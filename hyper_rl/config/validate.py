@@ -450,7 +450,16 @@ def _validate_moe_parallelism(accelerator: Mapping[str, Any], model: ModelRegist
     if world_size % (sizes["ep"] * sizes["edp_shard"]):
         raise ValueError("train.accelerator.ep * edp_shard must divide training world_size")
     with (Path(model.weights_path) / "config.json").open(encoding="utf-8") as config_file:
-        num_experts = _positive_integer(json.load(config_file), "num_experts", "model config")
+        config = json.load(config_file)
+        if model.family in ("deepseek_v41", "deepseek_v4"):
+            # V4(.1) nests the routed-expert count under text_config (vLLM
+            # shape) or keeps it flat (HyperParallel Trainer shape / V4
+            # release config); HP's own planner validates the crop.
+            num_experts = _positive_integer(
+                config.get("text_config", config), "n_routed_experts", "model config"
+            )
+        else:
+            num_experts = _positive_integer(config, "num_experts", "model config")
     if num_experts % sizes["ep"]:
         raise ValueError("train.accelerator.ep must divide num_experts")
 

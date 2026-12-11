@@ -26,7 +26,7 @@ from typing import Any, Optional
 
 
 SUPPORTED_WEIGHT_SYNC_STRATEGIES = frozenset(("full_gather",))
-SUPPORTED_WEIGHT_SYNC_FAMILIES = frozenset(("qwen3", "qwen3_moe", "qwen3_5"))
+SUPPORTED_WEIGHT_SYNC_FAMILIES = frozenset(("qwen3", "qwen3_moe", "qwen3_5", "deepseek_v41", "deepseek_v4"))
 
 
 @dataclass(frozen=True)

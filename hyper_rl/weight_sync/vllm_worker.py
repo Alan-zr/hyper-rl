@@ -37,6 +37,8 @@ from hyper_rl.workers.engine.model import (
     NATIVE_QWEN3_ARCHITECTURE,
     NATIVE_QWEN3_MOE_ARCHITECTURE,
     NATIVE_QWEN3_5_ARCHITECTURE,
+    NATIVE_DEEPSEEK_V41_ARCHITECTURE,
+    NATIVE_DEEPSEEK_V4_ARCHITECTURE,
     UNIFIED_MODEL_ARCHITECTURES,
 )
 from hyper_rl.weight_sync.model_adapter import rollout_tensor_descriptions
@@ -45,9 +47,11 @@ from hyper_rl.weight_sync.vllm_client import KEEP_SCHEDULER_PAUSED_TAG
 
 _SUPPORTED_ARCHITECTURES = frozenset(
     (
-            NATIVE_QWEN3_ARCHITECTURE,
+        NATIVE_QWEN3_ARCHITECTURE,
         NATIVE_QWEN3_MOE_ARCHITECTURE,
         NATIVE_QWEN3_5_ARCHITECTURE,
+        NATIVE_DEEPSEEK_V41_ARCHITECTURE,
+        NATIVE_DEEPSEEK_V4_ARCHITECTURE,
         *UNIFIED_MODEL_ARCHITECTURES,
     )
 )
@@ -377,6 +381,14 @@ def _load_packed_weights(
     if NATIVE_QWEN3_5_ARCHITECTURE in _worker_architectures(worker):
         _load_qwen3_5_checkpoint_weights(worker, model, weights)
         return
+    if NATIVE_DEEPSEEK_V41_ARCHITECTURE in _worker_architectures(worker):
+        _load_deepseek_v41_checkpoint_weights(worker, model, weights)
+        return
+    if NATIVE_DEEPSEEK_V4_ARCHITECTURE in _worker_architectures(worker):
+        # V4-Flash shares the fused-expert storage layout; only the Engram
+        # table branch of the expected-name derivation is inert here.
+        _load_deepseek_v41_checkpoint_weights(worker, model, weights)
+        return
     loaded = model.load_weights(weights)
     if weights and not loaded:
         raise RuntimeError(
@@ -418,6 +430,93 @@ def _load_qwen3_5_checkpoint_weights(worker: Any, model: Any, weights: list[tupl
         if not model.load_weights([(name, weight.clone())]):
             raise RuntimeError(f"Native Qwen3.5 loader did not accept weight {name!r}")
         worker._rl_received_weights.add(name)
+
+
+def _deepseek_v41_expected_checkpoint_names(worker: Any, model: Any) -> set[str]:
+    """Derive the rollout-side checkpoint names this worker must receive.
+
+    The Actor publishes canonical names; the model's own ``load_weights``
+    normalizes them into fused ``w13_weight``/``w2_weight`` storage through
+    its expert mapping. Expert storage parameters are therefore replaced by
+    every per-expert projection name, and the Engram table is skipped: it is
+    bound to the rollout checkpoint and never transferred by publication.
+    """
+    expected = set()
+    fused_expert_prefixes = set()
+    for name, _ in model.named_parameters():
+        # Text-only serving hosts the language model under a VL wrapper; the
+        # checkpoint namespace drops that wrapper prefix.
+        if name.startswith("language_model."):
+            name = name.removeprefix("language_model.")
+        # Skip the Engram embedding table: bound to the rollout checkpoint and
+        # reloaded from its indexed shards. q/k/wkv remain trainable policy.
+        if ".engram.embed" in name:
+            continue
+        if name.endswith((".w13_weight", ".w2_weight")):
+            # Fused expert storage: canonical names arrive per-expert instead.
+            fused_expert_prefixes.add(name.rsplit(".experts.", 1)[0] + ".experts")
+            continue
+        if ".gate_up_proj" in name:
+            # Merged gate/up storage (shared experts); the stacked loader
+            # accepts the two HF-style projections the Trainer publishes.
+            expected.add(name.replace("gate_up_proj", "gate_proj"))
+            expected.add(name.replace("gate_up_proj", "up_proj"))
+            continue
+        if name.endswith(".weight_fp32"):
+            # The precast FP32 router copy: layerwise reload's get_layer_size
+            # still names it, but checkpoint weights arrive as gate.weight.
+            expected.add(name.removesuffix("_fp32"))
+            continue
+        if name.endswith(".gate.e_score_correction_bias"):
+            # The Actor's router bias publishes as mlp.gate.bias.
+            expected.add(name.replace(".gate.e_score_correction_bias", ".gate.bias"))
+            continue
+        expected.add(name)
+    number_of_experts = int(
+        getattr(worker.model_config.hf_config, "n_routed_experts", 0)
+        or 0
+    )
+    if not fused_expert_prefixes and number_of_experts:
+        raise RuntimeError("DeepSeek-V4.1 rollout has no fused expert storage")
+    for prefix in fused_expert_prefixes:
+        for expert in range(number_of_experts):
+            expected.add(f"{prefix}.{expert}.gate_proj.weight")
+            expected.add(f"{prefix}.{expert}.up_proj.weight")
+            expected.add(f"{prefix}.{expert}.down_proj.weight")
+    return expected
+
+
+def _load_deepseek_v41_checkpoint_weights(worker: Any, model: Any, weights: list[tuple[str, Any]]) -> None:
+    """Reload DeepSeek-V4.1 checkpoint tensors with Native layerwise processing.
+
+    The Ascend FusedMoE post-processing transposes ``w13_weight``/``w2_weight``
+    (and optionally casts them to NZ), so direct ``param.data.copy_`` would
+    publish a corrupted layout. The layerwise reload restores the original
+    weight loaders, defers processing, and copies processed values back into
+    the same kernel tensor storage.
+    """
+    # Native reload restores loader attributes lost during Ascend expert postprocessing.
+    from vllm.model_executor.model_loader.reload import initialize_layerwise_reload  # pylint: disable=C0415
+
+    if not getattr(worker, "_rl_layerwise_reload", False):
+        worker._rl_expected_weights = _deepseek_v41_expected_checkpoint_names(worker, model)
+        worker._rl_received_weights = set()
+        with torch.device(worker.device):
+            initialize_layerwise_reload(model)
+        worker._rl_layerwise_reload = True
+    expected = worker._rl_expected_weights
+    received = worker._rl_received_weights
+    for name, weight in weights:
+        if name not in expected:
+            raise ValueError(f"Unexpected DeepSeek-V4.1 checkpoint weight {name!r}")
+        if name in received:
+            raise ValueError(f"Duplicate DeepSeek-V4.1 checkpoint weight {name!r}")
+        # Layerwise loaders may retain inputs until the other fused projections arrive.
+        # Own their storage before acknowledging and releasing the IPC producer buffer.
+        loaded = model.load_weights([(name, weight.clone())])
+        if not loaded:
+            raise RuntimeError(f"DeepSeek-V4.1 loader did not accept local weight {name!r}")
+        received.add(name)
 
 
 def _load_moe_checkpoint_weights(worker: Any, model: Any, weights: list[tuple[str, Any]]) -> None:
@@ -660,8 +759,11 @@ def _patch_ascend_weight_update_lifecycle() -> None:
 
     def wake_up(worker: Any, tags: Optional[list[str]] = None) -> None:
         """Keep MoE kernel layout intact until the explicit checkpoint transaction."""
-        if (NATIVE_QWEN3_MOE_ARCHITECTURE not in _worker_architectures(worker)
-                or (tags is not None and "weights" not in tags)):
+        architectures = _worker_architectures(worker)
+        moe_model = (NATIVE_QWEN3_MOE_ARCHITECTURE in architectures
+                     or NATIVE_DEEPSEEK_V41_ARCHITECTURE in architectures
+                     or NATIVE_DEEPSEEK_V4_ARCHITECTURE in architectures)
+        if (not moe_model or (tags is not None and "weights" not in tags)):
             original_wake(worker, tags)
             if UNIFIED_MODEL_ARCHITECTURES.intersection(_worker_architectures(worker)):
                 worker.model_runner.get_model().verify_numerical_policy()

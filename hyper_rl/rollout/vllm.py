@@ -738,6 +738,10 @@ class VLLMGenerationEngine:
         self._model = model
         self._config = dict(config.get("vllm", {}))
         self._deployment = str(self._config.get("deployment", "disjoint"))
+        # Optional engine-side checkpoint directory; defaults to the Trainer
+        # weights. DeepSeek-V4.1 needs the nested vLLM config shape while the
+        # Trainer reads the flat HyperParallel checkpoint config.
+        self._rollout_dir = str(self._config.get("model_path") or model.weights_path)
         self._rollout_model = rollout_model or resolve_vllm_model(
             model,
             self._config.get("model_implementation", "native"),
@@ -891,7 +895,7 @@ class VLLMGenerationEngine:
             "-m",
             frontend,
             "serve",
-            self._model.weights_path,
+            self._rollout_dir,
             "--host",
             host,
             "--port",
@@ -899,7 +903,11 @@ class VLLMGenerationEngine:
             "--served-model-name",
             self._model.name,
             "--tokenizer",
-            self._model.tokenizer_path,
+            # DeepSeek-V4.1 hashes its Engram n-grams over the rollout checkout's
+            # compressed token map; one tokenizer serves both sides here.
+            self._rollout_dir if self._rollout_model.family == "deepseek_v41"
+            else self._model.tokenizer_path,
+            # (V4-Flash ships a standard tokenizer; the model dir serves both.)
             "--tensor-parallel-size",
             str(worker_tensor_parallel_size(self._config)),
             "--data-parallel-size",
@@ -914,6 +922,17 @@ class VLLMGenerationEngine:
             command.extend(("--api-server-count", "1"))
         if self._rollout_model.family == "qwen3_5":
             command.append("--language-model-only")
+        if self._rollout_model.family in ("deepseek_v41", "deepseek_v4"):
+            # Text-only RL: skip the vision tower and multimodal warmup.
+            command.append("--language-model-only")
+        if self._rollout_model.family == "deepseek_v41":
+            # Share the host Engram tables across colocated DP replicas; the
+            # hash-head count does not divide the TP x EDP shard grid otherwise.
+            engram_value = self._config.get("engram_config")
+            engram_payload = dict(engram_value) if isinstance(engram_value, dict) else {}
+            engram_payload.setdefault("cpu_offload", True)
+            engram_payload.setdefault("dp_shared_memory", True)
+            command.extend(("--engram-config", json.dumps(engram_payload)))
         command.extend(self._server_feature_arguments())
         additional_config = {}
         if int(self._config.get("context_parallel_size", 1)) > 1:
