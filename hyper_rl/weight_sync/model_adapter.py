@@ -140,11 +140,22 @@ class ModelWeightAdapter:
 
     def _expert_slices(self, name: str, shape: Any) -> list[dict[str, Any]]:
         """Validate the public GroupedExperts layout before exposing its slices."""
-        if self._model.family != "qwen3_moe" or not _EXPERT_WEIGHT_PATTERN.fullmatch(name):
+        if (self._model.family not in ("qwen3_moe", "deepseek_v41", "deepseek_v4")
+                or not _EXPERT_WEIGHT_PATTERN.fullmatch(name)):
             return []
-        if self._source_config is None:
+        if self._model.family in ("deepseek_v41", "deepseek_v4") or not hasattr(self._source_config, "num_experts"):
+            # The Trainer's bound DeepseekV4Config counts experts as
+            # n_routed_experts; expose the JSON shape expert_weight_slices reads.
             config_path = Path(self._model.model.weights_path) / "config.json"
-            self._source_config = SimpleNamespace(**json.loads(config_path.read_text(encoding="utf-8")))
+            source = json.loads(config_path.read_text(encoding="utf-8"))
+            text = source.get("text_config", {})
+            if self._model.family in ("deepseek_v41", "deepseek_v4"):
+                source = {
+                    **{k: v for k, v in source.items() if k not in ("text_config", "vision_config")},
+                    **text,
+                    "num_experts": source.get("n_routed_experts", text.get("n_routed_experts", 0)),
+                }
+            self._source_config = SimpleNamespace(**source)
         return expert_weight_slices(name, shape, self._source_config)
 
     def packed_metadata(self, metadata: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -219,7 +230,7 @@ def build_model_weight_adapter(
     model: VLLMModelRegistration,
 ) -> ModelWeightAdapter:
     """Return the adapter owned by one registered model family."""
-    if model.family in ("qwen3", "qwen3_moe", "qwen3_5"):
+    if model.family in ("qwen3", "qwen3_moe", "qwen3_5", "deepseek_v41", "deepseek_v4"):
         return ModelWeightAdapter(model)
     raise ValueError(f"Unsupported weight-sync model family: {model.family!r}")
 

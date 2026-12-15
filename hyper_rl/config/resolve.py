@@ -104,7 +104,11 @@ def _build_model_target(
 ) -> Target:
     """Build the pretrained causal-language-model target."""
     attention_implementation = trainer_attention_implementation(model_config)
-    if family == "qwen3_5" or (family == "qwen3_moe" and not unified):
+    if family in ("deepseek_v41", "deepseek_v4"):
+        builder = HyperAutoModelForCausalLM.from_pretrained
+        target_path = "hyper_parallel.models.HyperAutoModelForCausalLM.from_pretrained"
+        builder_options = {}
+    elif family == "qwen3_5" or (family == "qwen3_moe" and not unified):
         builder = HyperAutoModelForCausalLM.from_pretrained
         target_path = "hyper_parallel.models.HyperAutoModelForCausalLM.from_pretrained"
         builder_options = {}
@@ -123,7 +127,7 @@ def _build_model_target(
         pretrained_model_name_or_path=str(model_config["weights_path"]),
         torch_dtype=_normalize_dtype_name(param_dtype_name) if mixed_precision_enabled else "float32",
         attn_implementation=attention_implementation,
-        force_hf=True,
+        force_hf=family not in ("deepseek_v41", "deepseek_v4"),
         local_files_only=True,
         trust_remote_code=model_trust_remote_code(model_config),
     )
@@ -182,6 +186,7 @@ def _build_fsdp_config(
     accelerator_config: Mapping[str, Any],
     mixed_precision_config: Mapping[str, Any],
     dp_shard: int,
+    family: str = "qwen3",
 ) -> FSDP2Config:
     """Build FSDP, mixed-precision, and CPU-offload settings."""
     mixed_precision_enabled = bool(mixed_precision_config.get("enabled", True))
@@ -207,6 +212,12 @@ def _build_fsdp_config(
                 _normalize_dtype_name(mixed_precision_config.get("output_dtype"))
                 if mixed_precision_enabled
                 else None
+            ),
+            # V4.1 forwards its packed-sequence dataclass through HSDP hooks,
+            # whose dataclasses.replace walker cannot clone init=False caches;
+            # keep the caller's explicit choice otherwise.
+            cast_forward_inputs=bool(
+                mixed_precision_config.get("cast_forward_inputs", family not in ("deepseek_v41", "deepseek_v4"))
             ),
         ),
         enable_offload=bool(accelerator_config.get("cpu_offload", False)),
@@ -321,7 +332,8 @@ def build_runtime_config(
         ),
         accelerator=_build_accelerator_config(accelerator_config),
         fsdp_config=_build_fsdp_config(
-            accelerator_config, mixed_precision_config, dp_shard
+            accelerator_config, mixed_precision_config, dp_shard,
+            family=registration.family,
         ),
         mixed_precision=MixedPrecisionConfig(enabled=mixed_precision_enabled),
         activation_checkpoint=activation_checkpoint,

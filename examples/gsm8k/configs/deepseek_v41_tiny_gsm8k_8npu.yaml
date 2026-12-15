@@ -1,0 +1,195 @@
+# DeepSeek-V4.1 tiny (4L/4E, hc_mult=4, Engram) GRPO smoke — 8x Ascend 910B A3, colocated.
+#
+# Requires the V4.1 runtime prerequisites (see docs / porting checklist):
+#   - vllm-ascend hc_pre premix kernel fixes + Python row chunking patch
+#   - topk_softplus_sqrt PyTorch fallback on PYTHONPATH (sitecustomize)
+#   - HCCL port isolation for the rollout server (see server_hccl_* below)
+#
+# train.micro_batch_size MUST stay 1: the trainer shares one compressed-key
+# stream across documents, and multi-document packing is not supported yet.
+# (Measured rollout/trainer logprob mean |diff| ~0.004 with 1 document/forward.)
+model:
+  registry_name: deepseek_v41
+  name: deepseek_v41
+  weights_path: /models/DeepSeek-V41-tiny-4L-4E-hf
+  tokenizer_path: /models/DeepSeek-V41-tiny-4L-4E-hf
+  attn_implementation: eager
+  config_overrides: null
+data:
+  train_path: /data/gsm8k/train.parquet
+  test_path: /data/gsm8k/test.parquet
+  prompt_column: question
+  answer_column: answer
+  prompt_instruction: Let's think step by step and output the final answer after "####".
+  max_prompt_length: 512
+  max_train_samples: 512
+  shuffle: false
+  num_workers: 0
+  prefetch_factor: null
+  pin_memory: true
+rollout:
+  engine: vllm
+  num_return_sequences: 4
+  max_new_tokens: 256
+  ignore_eos: false
+  temperature: 1.0
+  top_p: 1.0
+  top_k: -1
+  seed: null
+  vllm:
+    sleep_level: 1
+    deployment: colocated
+    data_parallel_size: 8
+    port: 18501
+    model_implementation: native
+    model_path: /models/DeepSeek-V41-tiny-4L-4E-vllm
+    tensor_parallel_size: 1
+    weight_sync:
+      strategy: full_gather
+      bucket_size_mb: 128
+    dtype: bfloat16
+    trust_remote_code: false
+    enforce_eager: true
+    batch_invariant: false
+    enable_prefix_caching: false
+    enable_chunked_prefill: false
+    gpu_memory_utilization: 0.5
+    max_model_len: 1024
+    block_size: 128
+    max_num_seqs: 32
+    max_num_batched_tokens: 2048
+    logprobs_mode: raw_logprobs
+    startup_timeout: 1200
+    request_timeout: 600
+    disable_log_stats: true
+    task_queue_enable: 1
+    server_hccl_if_base_port: 62600
+    server_hccl_npu_socket_port_range: 62600-62799
+  collect_log_probs: true
+agentic:
+  module_path: examples.gsm8k.agent
+  environment: gsm8k_tools
+  interaction_mode: single_turn
+  max_turns: 1
+  max_observation_tokens: 0
+  protocol: json_function_call
+  apply_chat_template: false
+  max_episode_tokens: null
+  tool_timeout_seconds: 5.0
+  tool_max_concurrency: 2
+  tool_max_calls_per_turn: 2
+evaluation:
+  enabled: true
+  batch_size: 64
+  max_samples: 100
+  max_new_tokens: 256
+  temperature: 0.0
+  top_p: 1.0
+  top_k: -1
+  do_sample: false
+  log_samples: 0
+  progress_steps: 0
+  at_end: false
+  before_train: false
+  every_n_steps: 1000
+algorithm:
+  name: grpo
+  advantage_epsilon: 1.0e-06
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.2
+  clip_ratio_c: 3.0
+  kl_coef: 0.001
+  kl_type: low_var_kl
+  loss_aggregation: token-mean
+train:
+  token_log_probs_mode: dense
+  model_init_cpu_threads: 8
+  max_steps: 50
+  seed: 42
+  prompt_batch_size: 8
+  micro_batch_size: 1
+  response_mini_batch_size: 32
+  policy_update_epochs: 1
+  init_device: meta
+  comm_backend: hccl
+  learning_gate:
+    enabled: false
+    min_gradient_norm: 0.0
+    require_mixed_rewards: false
+  accelerator:
+    dp_replicate: 1
+    dp_shard: 8
+    tp: 1
+    cp: 1
+    pp: 1
+    reshard_after_forward: true
+    comm_fusion: true
+    cpu_offload: false
+    activation_checkpoint: full
+    reference_cpu_offload: true
+    offload_during_rollout: true
+  mixed_precision:
+    enabled: true
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    output_dtype: null
+  optimizer:
+    lr: 1.0e-05
+    lr_min: 0.0
+    lr_decay_style: constant
+    lr_warmup_ratio: 0.0
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+    eps: 1.0e-08
+    betas:
+    - 0.9
+    - 0.999
+    foreach: null
+    fp32_main_params: true
+    no_decay_params: []
+  checkpoint:
+    load_path: null
+    output_dir: /results/dsv41_tiny
+    save_steps: 0
+    save_final: false
+    verify_reload: false
+  old_log_prob_source: actor
+  gradient_sync_each_micro_batch: true
+  balance_dp_tokens: false
+  plan_overrides:
+  - match:
+    - model.layers.*.attn_hc
+    - model.layers.*.ffn_hc
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.PipelinedMhc
+  - match: model.layers.*.engram
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.Engram
+  - match: model.layers.*.self_attn
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
+  - match: '*.mlp.forward'
+    when: ep
+    region_dispatch: false
+    replace:
+      kind: method
+      implementation:
+        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+        use_grouped_gemm: false
+logging:
+  backends:
+  - console
+  project_name: hyper-rl
+  experiment_name: dsv41_tiny_gsm8k
+  log_steps: 1
+  log_samples: 64
+  wandb:
+    mode: disabled
+    entity: null
+    directory: /results/wandb

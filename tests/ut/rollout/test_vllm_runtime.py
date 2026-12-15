@@ -936,6 +936,7 @@ def test_engine_exposes_weight_sync_strategy_and_streaming_stats() -> None:
     )
     engine._model = _model()
     engine._rollout_model = resolve_vllm_model(engine._model, "native")
+    engine._rollout_dir = str(engine._model.weights_path)
     engine._deployment = "colocated"
     engine._config = {
         "tensor_parallel_size": 1,

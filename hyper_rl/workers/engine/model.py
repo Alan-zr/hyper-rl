@@ -20,6 +20,7 @@ __all__ = [
     "NATIVE_QWEN3_ARCHITECTURE",
     "NATIVE_QWEN3_MOE_ARCHITECTURE",
     "NATIVE_QWEN3_5_ARCHITECTURE",
+    "NATIVE_DEEPSEEK_V41_ARCHITECTURE",
     "UNIFIED_QWEN3_ARCHITECTURE",
     "UNIFIED_QWEN3_MOE_ARCHITECTURE",
     "UNIFIED_MODEL_ARCHITECTURES",
@@ -60,6 +61,8 @@ SUPPORTED_MODEL_IMPLEMENTATIONS = (
 NATIVE_QWEN3_ARCHITECTURE = "Qwen3ForCausalLM"
 NATIVE_QWEN3_MOE_ARCHITECTURE = "Qwen3MoeForCausalLM"
 NATIVE_QWEN3_5_ARCHITECTURE = "Qwen3_5ForConditionalGeneration"
+NATIVE_DEEPSEEK_V41_ARCHITECTURE = "DeepseekV41ForCausalLM"
+NATIVE_DEEPSEEK_V4_ARCHITECTURE = "DeepseekV4ForCausalLM"
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,10 @@ class ModelRegistration:
         if (self.hf_architecture == NATIVE_QWEN3_5_ARCHITECTURE
                 and self.model_type == "qwen3_5" and self.text_model_type == "qwen3_5_text"):
             return "qwen3_5"
+        if self.hf_architecture == NATIVE_DEEPSEEK_V41_ARCHITECTURE:
+            return "deepseek_v41"
+        if self.hf_architecture == NATIVE_DEEPSEEK_V4_ARCHITECTURE:
+            return "deepseek_v4"
         raise ValueError(
             "Unsupported RL model identity: "
             f"architecture={self.hf_architecture!r}, model_type={self.model_type!r}, "
@@ -119,6 +126,47 @@ class VLLMModelRegistration:
             if name.startswith(("model.layers.", "model.embed_tokens.", "model.norm.")):
                 return "model.language_model." + name.removeprefix("model.")
             raise ValueError(f"Expected a text-only Qwen3.5 Actor parameter, got {name!r}")
+        if self.family in ("deepseek_v41", "deepseek_v4"):
+            # Map HyperParallel parameter naming onto the vLLM-Ascend rollout
+            # names that load_weights accepts: attention projections (wq_a/wq_b/
+            # wkv/wo_a/wo_b, q_norm, attn_sink), the per-layer pipelined mHC
+            # coefficients, the indexer projections and the routed experts.
+            # Suffix matching covers both ``.weight`` parameters and bare ones
+            # (sinks, fn, base, scale).
+            renames = {
+                "self_attn.q_a_proj.weight": "self_attn.wq_a.weight",
+                "self_attn.q_b_proj.weight": "self_attn.wq_b.weight",
+                "self_attn.kv_proj.weight": "self_attn.wkv.weight",
+                "self_attn.o_a_proj.weight": "self_attn.wo_a.weight",
+                "self_attn.o_b_proj.weight": "self_attn.wo_b.weight",
+                "self_attn.q_a_norm.weight": "self_attn.q_norm.weight",
+                "self_attn.kv_norm.weight": "self_attn.kv_norm.weight",
+                "self_attn.sinks": "self_attn.attn_sink",
+                "self_attn.indexer.q_b_proj.weight": "self_attn.indexer.wq_b.weight",
+                "attn_hc.fn": "hc_attn_fn",
+                "attn_hc.base": "hc_attn_base",
+                "attn_hc.scale": "hc_attn_scale",
+                "ffn_hc.fn": "hc_ffn_fn",
+                "ffn_hc.base": "hc_ffn_base",
+                "ffn_hc.scale": "hc_ffn_scale",
+            }
+            # Longest source first so indexer.q_b_proj shadows self_attn.q_b_proj.
+            for source, target in sorted(renames.items(), key=lambda item: -len(item[0])):
+                if name.endswith(source):
+                    return name[: -len(source)] + target
+            if ".mlp.experts." in name:
+                # vLLM _load_model_weights also maps w1/w3/w2 itself, but the
+                # canonical checkpoint names arrive before that normalization
+                # matches parameters, so rename here explicitly.
+                return (name
+                        .replace(".w1.weight", ".gate_proj.weight")
+                        .replace(".w3.weight", ".up_proj.weight")
+                        .replace(".w2.weight", ".down_proj.weight"))
+            if name.endswith(".engram.embed.weight"):
+                # The rollout loads the Engram table from its own indexed
+                # checkpoint regardless of what this publication transfers;
+                # the table is a frozen cache, not an RL-trained parameter.
+                return None
         return name
 
 
@@ -148,6 +196,8 @@ def architecture_for_implementation(
     architectures["qwen3_moe"] = {NATIVE_MODEL_IMPLEMENTATION: NATIVE_QWEN3_MOE_ARCHITECTURE,
                                   "unified": UNIFIED_QWEN3_MOE_ARCHITECTURE}
     architectures["qwen3_5"] = {NATIVE_MODEL_IMPLEMENTATION: NATIVE_QWEN3_5_ARCHITECTURE}
+    architectures["deepseek_v41"] = {NATIVE_MODEL_IMPLEMENTATION: NATIVE_DEEPSEEK_V41_ARCHITECTURE}
+    architectures["deepseek_v4"] = {NATIVE_MODEL_IMPLEMENTATION: NATIVE_DEEPSEEK_V4_ARCHITECTURE}
     try:
         return architectures[model_family][normalized]
     except KeyError as error:
@@ -195,6 +245,18 @@ def build_role_model(
     finally:
         if previous_threads is not None:
             torch.set_num_threads(previous_threads)
+    _prepare_role_model(model, distributed_setup, token_log_probs_mode, token_log_probs_chunk_size)
+    if frozen:
+        for parameter in model.parameters():
+            parameter.requires_grad_(False)
+        model.eval()
+    return model
+
+
+def _prepare_role_model(
+    model: torch.nn.Module, distributed_setup: object, token_log_probs_mode: str, token_log_probs_chunk_size: int,
+) -> None:
+    """Apply model-specific setup before binding the optional chunked log-probability head."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
     if model_type == "qwen3_moe" and not hasattr(model, "unified_sequence_multiple"):
         # Native TP-extend-EP also splits tokens; preserve unified models' existing declaration.
@@ -207,6 +269,13 @@ def build_role_model(
         )
     if model_type == "qwen3_moe" and not getattr(model, "_rl_rope_materialization_registered", False):
         rebuild_qwen3_moe_rotary_state(model)
+    if getattr(getattr(model, "config", None), "architectures", ()) and (
+            "DeepseekV41ForCausalLM" in model.config.architectures
+            or "DeepseekV4ForCausalLM" in model.config.architectures):
+        # V4(.1) consumes packed cu_seq_lens streams; RL batches stay dense here.
+        from hyper_rl.workers.adapters.deepseek_v41 import bind_dense_batch_forward  # pylint: disable=C0415
+
+        bind_dense_batch_forward(model)
     if token_log_probs_mode == "selected_chunked" or (token_log_probs_mode == "auto" and model_type == "qwen3_5_text"):
         # policy exports Actor, whose rollout imports this module during package initialization.
         from hyper_rl.workers.adapters.log_probs import bind_token_log_probs  # pylint: disable=C0415
@@ -215,13 +284,6 @@ def build_role_model(
             # The chunked head needs root weights resident; child layers keep their configured policy.
             model.set_reshard_after_forward(False, recurse=False)
         bind_token_log_probs(model, chunk_size=token_log_probs_chunk_size)
-    if frozen:
-        for parameter in model.parameters():
-            parameter.requires_grad_(False)
-        model.eval()
-    return model
-
-
 
 
 def iter_hsdp_roots(model: torch.nn.Module) -> Iterator[HSDPModule]:
