@@ -245,6 +245,18 @@ def build_role_model(
     finally:
         if previous_threads is not None:
             torch.set_num_threads(previous_threads)
+    _prepare_role_model(model, distributed_setup, token_log_probs_mode, token_log_probs_chunk_size)
+    if frozen:
+        for parameter in model.parameters():
+            parameter.requires_grad_(False)
+        model.eval()
+    return model
+
+
+def _prepare_role_model(
+    model: torch.nn.Module, distributed_setup: object, token_log_probs_mode: str, token_log_probs_chunk_size: int,
+) -> None:
+    """Apply model-specific setup before binding the optional chunked log-probability head."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
     if model_type == "qwen3_moe" and not hasattr(model, "unified_sequence_multiple"):
         # Native TP-extend-EP also splits tokens; preserve unified models' existing declaration.
@@ -272,13 +284,6 @@ def build_role_model(
             # The chunked head needs root weights resident; child layers keep their configured policy.
             model.set_reshard_after_forward(False, recurse=False)
         bind_token_log_probs(model, chunk_size=token_log_probs_chunk_size)
-    if frozen:
-        for parameter in model.parameters():
-            parameter.requires_grad_(False)
-        model.eval()
-    return model
-
-
 
 
 def iter_hsdp_roots(model: torch.nn.Module) -> Iterator[HSDPModule]:

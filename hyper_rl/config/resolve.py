@@ -127,7 +127,7 @@ def _build_model_target(
         pretrained_model_name_or_path=str(model_config["weights_path"]),
         torch_dtype=_normalize_dtype_name(param_dtype_name) if mixed_precision_enabled else "float32",
         attn_implementation=attention_implementation,
-        force_hf=not (family in ("deepseek_v41", "deepseek_v4")),
+        force_hf=family not in ("deepseek_v41", "deepseek_v4"),
         local_files_only=True,
         trust_remote_code=model_trust_remote_code(model_config),
     )

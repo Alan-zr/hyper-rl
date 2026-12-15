@@ -920,19 +920,6 @@ class VLLMGenerationEngine:
         if os.environ.get("HYPER_RL_ASYNC_TRAINING") == "1":
             # Partial-request admission has one owner even when inference uses multiple DP replicas.
             command.extend(("--api-server-count", "1"))
-        if self._rollout_model.family == "qwen3_5":
-            command.append("--language-model-only")
-        if self._rollout_model.family in ("deepseek_v41", "deepseek_v4"):
-            # Text-only RL: skip the vision tower and multimodal warmup.
-            command.append("--language-model-only")
-        if self._rollout_model.family == "deepseek_v41":
-            # Share the host Engram tables across colocated DP replicas; the
-            # hash-head count does not divide the TP x EDP shard grid otherwise.
-            engram_value = self._config.get("engram_config")
-            engram_payload = dict(engram_value) if isinstance(engram_value, dict) else {}
-            engram_payload.setdefault("cpu_offload", True)
-            engram_payload.setdefault("dp_shared_memory", True)
-            command.extend(("--engram-config", json.dumps(engram_payload)))
         command.extend(self._server_feature_arguments())
         additional_config = {}
         if int(self._config.get("context_parallel_size", 1)) > 1:
@@ -974,6 +961,19 @@ class VLLMGenerationEngine:
     def _server_feature_arguments(self) -> list[str]:
         """Build optional feature flags and parser arguments in CLI order."""
         command = []
+        if self._rollout_model.family == "qwen3_5":
+            command.append("--language-model-only")
+        if self._rollout_model.family in ("deepseek_v41", "deepseek_v4"):
+            # Text-only RL: skip the vision tower and multimodal warmup.
+            command.append("--language-model-only")
+        if self._rollout_model.family == "deepseek_v41":
+            # Share the host Engram tables across colocated DP replicas; the
+            # hash-head count does not divide the TP x EDP shard grid otherwise.
+            engram_value = self._config.get("engram_config")
+            engram_payload = dict(engram_value) if isinstance(engram_value, dict) else {}
+            engram_payload.setdefault("cpu_offload", True)
+            engram_payload.setdefault("dp_shared_memory", True)
+            command.extend(("--engram-config", json.dumps(engram_payload)))
         for key, default in (
             ("trust_remote_code", True),
             ("enable_expert_parallel", False),
