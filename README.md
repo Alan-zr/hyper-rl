@@ -3,7 +3,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hyper-rl-logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/hyper-rl-logo.svg">
-    <img src="docs/assets/hyper-rl-logo.svg" alt="Hyper-RL" width="323">
+    <img src="docs/assets/hyper-rl-logo.svg" alt="HyperRL" width="309">
   </picture>
 </h1>
 <p align="center"><strong>Simple to use · Easy to extend · Ascend-friendly</strong></p>

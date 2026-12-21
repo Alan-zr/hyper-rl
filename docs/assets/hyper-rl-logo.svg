@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
-     width="646" height="172" viewBox="0 0 646 172" role="img" aria-labelledby="brand-title">
-  <title id="brand-title">Hyper-RL</title>
+     width="618" height="172" viewBox="0 0 618 172" role="img" aria-labelledby="brand-title">
+  <title id="brand-title">HyperRL</title>
   <defs>
-    <linearGradient id="letter-ink" gradientUnits="userSpaceOnUse" x1="0" y1="42" x2="418" y2="42">
+    <linearGradient id="letter-ink" gradientUnits="userSpaceOnUse" x1="0" y1="42" x2="389.2" y2="42">
       <stop offset="0%" stop-color="#2349A6"/>
-      <stop offset="60.530239%" stop-color="#2E59BD"/>
-      <stop offset="80.706986%" stop-color="#2868AE"/>
+      <stop offset="65.009353%" stop-color="#2E59BD"/>
+      <stop offset="86.679137%" stop-color="#2868AE"/>
       <stop offset="100%" stop-color="#176F95"/>
     </linearGradient>
     <linearGradient id="bridge-ink" gradientUnits="userSpaceOnUse" x1="0" y1="48" x2="45.7" y2="28">
@@ -88,14 +88,13 @@
       <path d="M243.94 27.6 L255.44 27.6 L255.44 35.6 L255.64 35.6 Q257.64 31.4 261.24 28.8 Q264.84 26.2 269.64 26.2 Q270.34 26.2 271.14 26.25 Q271.94 26.3 272.54 26.5 L272.54 37.5 Q271.34 37.2 270.49 37.1 Q269.64 37 268.84 37 Q264.74 37 262.24 38.5 Q259.74 40 258.34 42.1 Q256.94 44.2 256.44 46.4 Q255.94 48.6 255.94 49.9 L255.94 75.6 L243.94 75.6 Z"/>
     </g>
     <g id="rl">
-      <path d="M273.25 43.5H299.5V54H273.25Z"/>
       <path fill-rule="evenodd"
-            d="M310 4.8H335.6Q341.2 4.8 345.25 7.1L353.9 12.05Q359.8 15.45 359.8 23.3V27.55
-               Q359.8 35.75 353.4 39.5L345.6 44.1L364.4 75.6H349.25L332.05 46.45H322.6V75.6H310Z
-               M322.6 15.3V35.9H335.5Q338.65 35.9 341.15 34.45L345.65 31.85
-               Q347.65 30.7 347.65 27.45V23.85Q347.65 20.95 345.4 19.65L340.9 17
-               Q337.95 15.3 335.05 15.3Z"/>
-      <path d="M373 8.5L385.6 4.8V64.4H418V75.6H373Z"/>
+            d="M281.2 4.8H306.8Q312.4 4.8 316.45 7.1L325.1 12.05Q331 15.45 331 23.3V27.55
+               Q331 35.75 324.6 39.5L316.8 44.1L335.6 75.6H320.45L303.25 46.45H293.8V75.6H281.2Z
+               M293.8 15.3V35.9H306.7Q309.85 35.9 312.35 34.45L316.85 31.85
+               Q318.85 30.7 318.85 27.45V23.85Q318.85 20.95 316.6 19.65L312.1 17
+               Q309.15 15.3 306.25 15.3Z"/>
+      <path d="M344.2 8.5L356.8 4.8V64.4H389.2V75.6H344.2Z"/>
     </g>
   </g>
 </svg>
