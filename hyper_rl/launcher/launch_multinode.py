@@ -90,6 +90,7 @@ def cleanup_node() -> str:
 
 
 def _node_environment(ip, extra_env, device_base, nproc, run_path):
+    """Build the isolated environment for one torchrun process."""
     interface = _interface_for(ip)
     env = os.environ.copy()
     for name in _STALE_ENV:
@@ -134,6 +135,7 @@ def _node_environment(ip, extra_env, device_base, nproc, run_path):
 
 @contextmanager
 def _relay(rank, master_addr, workdir, env, log, use_relay):
+    """Keep the node relay alive for the lifetime of torchrun."""
     if not use_relay:
         yield "no relay (direct endpoint)"
         return
@@ -264,6 +266,7 @@ def _check_placement(nodes: int, resource_prefix: str) -> None:
 
 
 def _wait_for_nodes(refs, run_dir):
+    """Stream rank logs until all Ray tasks finish and report their exit codes."""
     offsets = {rank: 0 for rank in range(len(refs))}
     pending = set(refs)
     try:

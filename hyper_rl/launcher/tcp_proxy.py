@@ -26,6 +26,7 @@ import asyncio
 
 
 async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Forward bytes until EOF and close the destination stream."""
     try:
         while True:
             data = await reader.read(1 << 16)
@@ -38,7 +39,7 @@ async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
     finally:
         try:
             writer.close()
-        except Exception:
+        except (OSError, RuntimeError):
             pass
 
 
