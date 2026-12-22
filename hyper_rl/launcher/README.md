@@ -5,7 +5,7 @@
 
 ## 目录结构
 
-```
+```text
 hyper_rl/launcher/
 ├── __init__.py            # 子包说明
 ├── launch_multinode.py    # 启动器：Ray 逐节点起 torchrun 端点
@@ -49,14 +49,15 @@ hyper_rl/launcher/
 # cluster 部署（外部 8 节点 vLLM 服务，直连，无 relay）
 python -m hyper_rl.launcher.launch_multinode \
   --nodes 8 --nproc 8 --device-base 8 --no-relay \
-  --config config.yaml --run-id <run-id> --train.max_steps=100
+  --config config.yaml --run-id demo-001 --train.max_steps=100
 
 # colocated 单节点服务 + 多机 trainer（默认带 relay）
 python -m hyper_rl.launcher.launch_multinode \
-  --nodes 8 --nproc 8 --config config.yaml --run-id <run-id>
+  --nodes 8 --nproc 8 --config config.yaml --run-id demo-001
 ```
 
-环境契约（合入前请确认/文档化）：
+环境契约
+
 - 每个节点需在 Ray 中注册 `<resource-prefix><rank>` 自定义资源，且本 launcher
   以 `ray.init(address="auto")` 连接现有集群；
 - 各节点共享一个可写文件系统目录（run 日志 + barrier rendezvous）；

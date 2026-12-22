@@ -1,3 +1,17 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Launch the Hyper-RL trainer across Ray nodes.
 
 Every node runs its own torchrun process (``--nnodes N``, ``--nproc-per-node P``)
@@ -15,6 +29,7 @@ the scheduler can only place rank k on the node that advertises it.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -42,13 +57,13 @@ _STALE_ENV = (
 
 
 def _first_ip() -> str:
-    addresses = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    addresses = subprocess.run(["hostname", "-I"], capture_output=True, text=True, check=False).stdout.split()
     return addresses[0] if addresses else ""
 
 
 def _interface_for(ip: str) -> str:
     """Return the interface that owns ``ip`` (bond0, eno0, ...)."""
-    output = subprocess.run(["ifconfig"], capture_output=True, text=True).stdout
+    output = subprocess.run(["ifconfig"], capture_output=True, text=True, check=False).stdout
     current = None
     for line in output.splitlines():
         if line and not line[0].isspace() and ":" in line:
@@ -68,50 +83,13 @@ def cleanup_node() -> str:
     ]
     killed = []
     for pattern in patterns:
-        result = subprocess.run(["pkill", "-f", pattern], capture_output=True, text=True)
+        result = subprocess.run(["pkill", "-f", pattern], capture_output=True, text=True, check=False)
         if result.returncode == 0:
             killed.append(pattern)
     return f"cleaned={killed}"
 
 
-@ray.remote(num_cpus=1, max_retries=0)
-def run_node(rank: int, run_dir: str, workdir: str, master_addr: str, nnodes: int,
-             config: str, overrides: list[str], nproc: int = NPROC,
-             module: str = DEFAULT_MODULE,
-             extra_env: dict | None = None,
-             device_base: int = 0,
-             use_relay: bool = True,
-             resource_prefix: str = DEFAULT_RESOURCE_PREFIX) -> int:
-    """Run one torchrun endpoint, with the loopback relay when requested."""
-    run_path = Path(run_dir)
-    log_path = run_path / f"node{rank}.log"
-    log = log_path.open("w")
-
-    # Only the node advertising <resource-prefix><rank> can satisfy the
-    # resource request. Verify the placement at runtime instead of trusting it.
-    runtime_node_id = ray.get_runtime_context().get_node_id()
-    expected_node_id = next(
-        (node["NodeID"] for node in ray.nodes()
-         if node.get("Alive") and f"{resource_prefix}{rank}" in node.get("Resources", {})),
-        None,
-    )
-    ip = _first_ip()
-    placement = {
-        "rank": rank,
-        "node_id": runtime_node_id,
-        "expected_node_id": expected_node_id,
-        "ip": ip,
-    }
-    with (run_path / "placement.jsonl").open("a") as stream:
-        stream.write(json.dumps(placement) + "\n")
-    log.write(f"[placement] {json.dumps(placement)}\n")
-    log.flush()
-    print(f"node{rank}: placement {json.dumps(placement)}", flush=True)
-    if expected_node_id is not None and runtime_node_id != expected_node_id:
-        log.write(f"[placement] mismatch: expected {expected_node_id}, got {runtime_node_id}\n")
-        log.close()
-        return 91
-
+def _node_environment(ip, extra_env, device_base, nproc, run_path):
     interface = _interface_for(ip)
     env = os.environ.copy()
     for name in _STALE_ENV:
@@ -151,54 +129,96 @@ def run_node(rank: int, run_dir: str, workdir: str, master_addr: str, nnodes: in
     })
     env.pop("HYPER_RL_CONSISTENCY_PROFILE", None)
     env.pop("HYPER_RL_UNIFIED_EXECUTION", None)
+    return env
 
-    relay = None
-    if use_relay:
-        if rank == 0:
-            relay_listen = f"{master_addr}:{RELAY_PORT}"
-            relay_target = f"127.0.0.1:{SERVER_PORT}"
-        else:
-            relay_listen = f"127.0.0.1:{SERVER_PORT}"
-            relay_target = f"{master_addr}:{RELAY_PORT}"
 
-        relay = subprocess.Popen(
-            [sys.executable, "-m", "hyper_rl.launcher.tcp_proxy",
-             "--listen", relay_listen, "--target", relay_target],
-            stdout=log, stderr=subprocess.STDOUT, env=env, cwd=workdir,
-        )
-    if not any(item.startswith("--train.checkpoint.output_dir") for item in overrides):
-        overrides = [*overrides, f"--train.checkpoint.output_dir={run_path / 'checkpoints'}"]
-    torchrun = [
-        sys.executable, "-m", "torch.distributed.run",
-        "--nnodes", str(nnodes), "--node-rank", str(rank),
-        "--nproc-per-node", str(nproc),
-        "--master-addr", master_addr, "--master-port", str(DIST_PORT),
-        "--module", module,
-        config, *overrides,
-    ]
-    cann_env = Path("/usr/local/Ascend/cann/set_env.sh")
-    if cann_env.is_file():
-        command = ["bash", "-c", 'source /usr/local/Ascend/cann/set_env.sh && exec "$@"',
-                   "cann", *torchrun]
+@contextmanager
+def _relay(rank, master_addr, workdir, env, log, use_relay):
+    if not use_relay:
+        yield "no relay (direct endpoint)"
+        return
+    if rank == 0:
+        relay_listen = f"{master_addr}:{RELAY_PORT}"
+        relay_target = f"127.0.0.1:{SERVER_PORT}"
     else:
-        command = torchrun
-    if use_relay:
-        print(f"node{rank}: ifname={interface} relay {relay_listen} -> {relay_target}", flush=True)
-    else:
-        print(f"node{rank}: ifname={interface} no relay (direct endpoint)", flush=True)
-    print(f"node{rank}: {' '.join(command)}", flush=True)
-    try:
-        proc = subprocess.run(command, env=env, cwd=workdir, stdout=log, stderr=subprocess.STDOUT)
-        code = proc.returncode
-    finally:
-        if relay is not None:
+        relay_listen = f"127.0.0.1:{SERVER_PORT}"
+        relay_target = f"{master_addr}:{RELAY_PORT}"
+
+    with subprocess.Popen(
+        [sys.executable, "-m", "hyper_rl.launcher.tcp_proxy",
+         "--listen", relay_listen, "--target", relay_target],
+        stdout=log, stderr=subprocess.STDOUT, env=env, cwd=workdir,
+    ) as relay:
+        try:
+            yield f"relay {relay_listen} -> {relay_target}"
+        finally:
             relay.terminate()
             try:
                 relay.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 relay.kill()
-        log.close()
-    return code
+
+
+
+@ray.remote(num_cpus=1, max_retries=0)
+def run_node(rank: int, run_dir: str, workdir: str, master_addr: str, nnodes: int,
+             config: str, overrides: list[str], nproc: int = NPROC,
+             module: str = DEFAULT_MODULE,
+             extra_env: dict | None = None,
+             device_base: int = 0,
+             use_relay: bool = True,
+             resource_prefix: str = DEFAULT_RESOURCE_PREFIX) -> int:
+    """Run one torchrun endpoint, with the loopback relay when requested."""
+    run_path = Path(run_dir)
+    log_path = run_path / f"node{rank}.log"
+    with log_path.open("w") as log:
+        # Only the node advertising <resource-prefix><rank> can satisfy the
+        # resource request. Verify the placement at runtime instead of trusting it.
+        runtime_node_id = ray.get_runtime_context().get_node_id()
+        expected_node_id = next(
+            (node["NodeID"] for node in ray.nodes()
+             if node.get("Alive") and f"{resource_prefix}{rank}" in node.get("Resources", {})),
+            None,
+        )
+        ip = _first_ip()
+        placement = {
+            "rank": rank,
+            "node_id": runtime_node_id,
+            "expected_node_id": expected_node_id,
+            "ip": ip,
+        }
+        with (run_path / "placement.jsonl").open("a") as stream:
+            stream.write(json.dumps(placement) + "\n")
+        log.write(f"[placement] {json.dumps(placement)}\n")
+        log.flush()
+        print(f"node{rank}: placement {json.dumps(placement)}", flush=True)
+        if expected_node_id is not None and runtime_node_id != expected_node_id:
+            log.write(f"[placement] mismatch: expected {expected_node_id}, got {runtime_node_id}\n")
+            return 91
+
+        env = _node_environment(ip, extra_env, device_base, nproc, run_path)
+        if not any(item.startswith("--train.checkpoint.output_dir") for item in overrides):
+            overrides = [*overrides, f"--train.checkpoint.output_dir={run_path / 'checkpoints'}"]
+        torchrun = [
+            sys.executable, "-m", "torch.distributed.run",
+            "--nnodes", str(nnodes), "--node-rank", str(rank),
+            "--nproc-per-node", str(nproc),
+            "--master-addr", master_addr, "--master-port", str(DIST_PORT),
+            "--module", module,
+            config, *overrides,
+        ]
+        cann_env = Path("/usr/local/Ascend/cann/set_env.sh")
+        if cann_env.is_file():
+            command = ["bash", "-c", 'source /usr/local/Ascend/cann/set_env.sh && exec "$@"',
+                       "cann", *torchrun]
+        else:
+            command = torchrun
+        with _relay(rank, master_addr, workdir, env, log, use_relay) as route:
+            print(f"node{rank}: ifname={env['GLOO_SOCKET_IFNAME']} {route}", flush=True)
+            print(f"node{rank}: {' '.join(command)}", flush=True)
+            return subprocess.run(
+                command, env=env, cwd=workdir, stdout=log, stderr=subprocess.STDOUT, check=False
+            ).returncode
 
 
 def _drain(path: Path, offset: int) -> int:
@@ -243,7 +263,28 @@ def _check_placement(nodes: int, resource_prefix: str) -> None:
         print(f"{resource_prefix}{rank} -> {owners[rank][0][:12]}")
 
 
+def _wait_for_nodes(refs, run_dir):
+    offsets = {rank: 0 for rank in range(len(refs))}
+    pending = set(refs)
+    try:
+        while pending:
+            done, pending = ray.wait(list(pending), timeout=2.0)
+            for rank in range(len(refs)):
+                offsets[rank] = _drain(run_dir / f"node{rank}.log", offsets[rank])
+            if done:
+                pending = set(pending)
+    except KeyboardInterrupt:
+        print("\ninterrupted; node processes keep running until node tasks exit", flush=True)
+        raise
+    codes = ray.get(refs)
+    for rank in range(len(refs)):
+        offsets[rank] = _drain(run_dir / f"node{rank}.log", offsets[rank])
+    print("exit codes: " + " ".join(f"node{rank}={code}" for rank, code in enumerate(codes)))
+    return 0 if all(code == 0 for code in codes) else 1
+
+
 def main() -> int:
+    """Check Ray placement and launch the requested trainer ranks."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-cleanup", action="store_true", help="Keep processes from earlier runs")
     parser.add_argument("--check", action="store_true", help="Only verify per-rank node placement")
@@ -297,23 +338,7 @@ def main() -> int:
                 args.nproc, args.module, extra_env, args.device_base, not args.no_relay,
                 args.resource_prefix)
             for rank in range(args.nodes)]
-    offsets = {rank: 0 for rank in range(args.nodes)}
-    pending = set(refs)
-    try:
-        while pending:
-            done, pending = ray.wait(list(pending), timeout=2.0)
-            for rank in range(args.nodes):
-                offsets[rank] = _drain(run_dir / f"node{rank}.log", offsets[rank])
-            if done:
-                pending = set(pending)
-    except KeyboardInterrupt:
-        print("\ninterrupted; node processes keep running until node tasks exit", flush=True)
-        raise
-    codes = ray.get(refs)
-    for rank in range(args.nodes):
-        offsets[rank] = _drain(run_dir / f"node{rank}.log", offsets[rank])
-    print("exit codes: " + " ".join(f"node{rank}={code}" for rank, code in enumerate(codes)))
-    return 0 if all(code == 0 for code in codes) else 1
+    return _wait_for_nodes(refs, run_dir)
 
 
 if __name__ == "__main__":

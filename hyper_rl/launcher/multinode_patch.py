@@ -1,3 +1,17 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Multi-node adaptations for the Hyper-RL runtime.
 
 The upstream runtime assumes that every trainer rank runs on one host:
@@ -14,14 +28,25 @@ the trainer runtime (`hyper_rl.launcher.multinode_entry` does this).
 """
 from __future__ import annotations
 
+import collections
 import dataclasses
 import json
+import logging
 import os
 import tempfile
 import time
+from functools import cache
+from importlib import import_module
 from pathlib import Path
+from typing import Any
 
-_PATCHED = False
+import torch
+import torch.distributed as dist
+
+from hyper_rl.config import validate as validation
+from hyper_rl.config.validate import model_parallel_size
+from hyper_rl.rollout import topology as topology_module
+from hyper_rl.trainer import build as build_module
 
 
 def _local_world_size(global_world: int) -> int:
@@ -37,8 +62,6 @@ def _startup_barrier(key: str, timeout_s: int = 1800) -> None:
     per rank) provided by the launcher, so it needs no extra port.
     """
     try:
-        import torch.distributed as dist  # pylint: disable=import-outside-toplevel
-
         if dist.is_initialized():
             return
         rank = int(os.environ["RANK"])
@@ -61,24 +84,25 @@ def _startup_barrier(key: str, timeout_s: int = 1800) -> None:
             "Trainer ranks did not reach the startup barrier: "
             f"seen={len(list(directory.glob(f'{key}_rank*')))}, world={world}, dir={directory}"
         )
-    except RuntimeError:
-        raise
-    except KeyError:  # pylint: disable=try-except-raise
+    except KeyError:
         # Single-process tools without torchrun/launcher env keep the legacy path.
         return
 
 
+@cache
 def install() -> None:
-    """Install all patches once in the current process."""
-    global _PATCHED
-    if _PATCHED:
-        return
+    """Install the runtime adapters once per trainer process."""
+    _install_validation()
+    _install_topology()
+    if os.environ.get("HX_MULTINODE") == "1":
+        _install_ipc()
+    _install_model_defaults()
+    _install_host_optimizer()
+    _install_publication()
+    _install_startup_barrier()
 
-    from hyper_rl.config import validate as validation
-    from hyper_rl.config.validate import model_parallel_size
-    from hyper_rl.rollout import topology as topology_module
-    from hyper_rl.trainer import build as build_module
 
+def _install_validation():
     original_colocated = validation._validate_colocated_vllm
 
     def validate_colocated(vllm, accelerator, trainer_world_size, rollout_dp, rollout_tp):
@@ -141,21 +165,21 @@ def install() -> None:
             if vllm.get("enable_eplb", False):
                 raise ValueError("DeepSeek-V4(.1) does not support enable_eplb")
             validation._validate_moe_parallelism(accelerator, model)
-            return
+            return None
         return original_model_scope(config, model)
 
     validation._validate_model_scope = validate_model_scope
     # resolve.py imports the validator directly; rebind its module-level name.
     try:
-        from hyper_rl.config import resolve as resolve_module
+        resolve_module = import_module("hyper_rl.config.resolve")
 
         resolve_module._validate_model_scope = validate_model_scope
     except Exception:  # pragma: no cover - optional import surface
         pass
 
-    original_shared = build_module._validate_shared_vllm_metadata
-
     def validate_shared(metadata, deployment, world_size, expected_devices):
+        # The upstream signature includes global size, but device counts are local.
+        del world_size
         if not metadata:
             raise ValueError("Shared rollout metadata is empty")
         if deployment == "cluster":
@@ -166,34 +190,21 @@ def install() -> None:
                     f"Cluster rollout requires the same endpoint on every rank: endpoints={endpoints!r}"
                 )
             return
-        if deployment == "colocated":
-            for rank, rank_metadata in enumerate(metadata):
-                local_world, _, _, devices = rank_metadata
-                device_ids = [device.strip() for device in str(devices).split(",")]
-                if (
-                    not device_ids
-                    or not all(device_ids)
-                    or len(set(device_ids)) != len(device_ids)
-                    or len(device_ids) != int(local_world)
-                ):
-                    raise ValueError(
-                        "Colocated rollout requires one unique visible NPU per local Trainer rank: "
-                        f"rank={rank}, local_world_size={local_world}, devices={devices!r}"
-                    )
-        else:
-            for rank, rank_metadata in enumerate(metadata):
-                _, _, _, devices = rank_metadata
-                device_ids = [device.strip() for device in str(devices).split(",")]
-                if (
-                    not device_ids
-                    or not all(device_ids)
-                    or len(set(device_ids)) != len(device_ids)
-                    or len(device_ids) != int(expected_devices)
-                ):
-                    raise ValueError(
-                        "Disjoint rollout requires DP x PCP x TP unique devices on every rank: "
-                        f"rank={rank}, devices={devices!r}, expected={expected_devices}"
-                    )
+        for rank, (local_world, _, _, devices) in enumerate(metadata):
+            colocated = deployment == "colocated"
+            count = local_world if colocated else expected_devices
+            device_ids = [device.strip() for device in str(devices).split(",")]
+            if all(device_ids) and len(set(device_ids)) == len(device_ids) == int(count):
+                continue
+            if colocated:
+                raise ValueError(
+                    "Colocated rollout requires one unique visible NPU per local Trainer rank: "
+                    f"rank={rank}, local_world_size={local_world}, devices={devices!r}"
+                )
+            raise ValueError(
+                "Disjoint rollout requires DP x PCP x TP unique devices on every rank: "
+                f"rank={rank}, devices={devices!r}, expected={expected_devices}"
+            )
         endpoints = {(host, port) for _, host, port, _ in metadata}
         if len(endpoints) != 1:
             raise ValueError(
@@ -207,6 +218,8 @@ def install() -> None:
 
     build_module._validate_shared_vllm_metadata = validate_shared
 
+
+def _install_topology():
     original_topology = topology_module.resolve_vllm_rollout_topology
 
     original_visible = topology_module._visible_rollout_devices
@@ -256,176 +269,182 @@ def install() -> None:
 
     topology_module.resolve_vllm_rollout_topology = resolve_topology
     try:
-        from hyper_rl.rollout import vllm as vllm_module
+        vllm_module = import_module("hyper_rl.rollout.vllm")
 
         vllm_module.resolve_vllm_rollout_topology = resolve_topology
     except Exception:  # pragma: no cover - optional import surface
         pass
 
+
+def _install_ipc():
     # IPC publication assumes every trainer rank shares a device with one rollout
     # worker. Here only the rollout host's ranks do, so scope device ownership and
     # handle export to that host while every rank still joins the weight broadcast.
-    if os.environ.get("HX_MULTINODE") == "1":
-        from hyper_rl.weight_sync import ipc as ipc_module
+    ipc_module = import_module("hyper_rl.weight_sync.ipc")
 
-        def device_order(physical_device_ids):
-            visible = tuple(
-                value.strip()
-                for value in os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",")
-                if value.strip()
+    def device_order(physical_device_ids: list[Any]) -> tuple[Any, ...]:
+        """Order the owner host devices by their visible IDs."""
+        visible = tuple(
+            value.strip()
+            for value in os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",")
+            if value.strip()
+        )
+        owner_prefix = str(physical_device_ids[0]).rsplit("-", maxsplit=1)[0]
+        owner_ids = [
+            value for value in physical_device_ids
+            if str(value).rsplit("-", maxsplit=1)[0] == owner_prefix
+        ]
+        by_id = {str(value).rsplit("-", maxsplit=1)[-1]: value for value in owner_ids}
+        if (
+            not visible
+            or set(visible) != set(by_id)
+            or len(by_id) != len(owner_ids)
+            or len(by_id) != len(visible)
+        ):
+            raise RuntimeError(
+                "IPC devices differ from ASCEND_RT_VISIBLE_DEVICES: "
+                f"{visible}, {physical_device_ids}"
             )
-            owner_prefix = str(physical_device_ids[0]).rsplit("-", maxsplit=1)[0]
-            owner_ids = [
-                value for value in physical_device_ids
-                if str(value).rsplit("-", maxsplit=1)[0] == owner_prefix
-            ]
-            by_id = {str(value).rsplit("-", maxsplit=1)[-1]: value for value in owner_ids}
-            if (
-                not visible
-                or set(visible) != set(by_id)
-                or len(by_id) != len(owner_ids)
-                or len(by_id) != len(visible)
-            ):
-                raise RuntimeError(
-                    "IPC devices differ from ASCEND_RT_VISIBLE_DEVICES: "
-                    f"{visible}, {physical_device_ids}"
-                )
-            return tuple(by_id[value] for value in visible)
+        return tuple(by_id[value] for value in visible)
 
-        def prepare(self, client, destination_tp_size):
-            if destination_tp_size != self._tensor_parallel_size:
-                raise ValueError("IPC destination size differs from rollout TP")
-            endpoint = ipc_module.shared_endpoint(client)
-            if self._context is not None:
-                if endpoint != self._context.endpoint:
-                    raise RuntimeError("IPC rollout endpoint changed after transport initialization")
-                return self._context
-            from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (
-                npu_generate_uuid,
-            )
-
-            device_id = npu_generate_uuid()
-            physical_ids = [None] * ipc_module.dist.get_world_size()
-            ipc_module.dist.all_gather_object(physical_ids, device_id)
-            ordered = device_order(physical_ids)
-            worker_count = self._data_parallel_size * self._tensor_parallel_size
-            workers = ipc_module.resolve_physical_worker_topology(
-                ordered[:worker_count],
-                data_parallel_size=self._data_parallel_size,
-                tensor_parallel_size=self._tensor_parallel_size,
-            )
-            local_worker = next(
-                (worker for worker in workers if worker.physical_device_id == device_id), None
-            )
-            self._context = ipc_module.IPCContext(endpoint, device_id, local_worker, workers)
+    def prepare(self, client: Any, destination_tp_size: int) -> ipc_module.IPCContext:
+        """Resolve IPC ownership across all trainer ranks."""
+        if destination_tp_size != self._tensor_parallel_size:
+            raise ValueError("IPC destination size differs from rollout TP")
+        endpoint = ipc_module.shared_endpoint(client)
+        if self._context is not None:
+            if endpoint != self._context.endpoint:
+                raise RuntimeError("IPC rollout endpoint changed after transport initialization")
             return self._context
+        # Load the Ascend extension only when the IPC transport is first used.
+        engine = import_module("vllm_ascend.distributed.weight_transfer.npu_ipc_engine")
+        device_id = engine.npu_generate_uuid()
+        physical_ids = [None] * ipc_module.dist.get_world_size()
+        ipc_module.dist.all_gather_object(physical_ids, device_id)
+        ordered = device_order(physical_ids)
+        worker_count = self._data_parallel_size * self._tensor_parallel_size
+        workers = ipc_module.resolve_physical_worker_topology(
+            ordered[:worker_count],
+            data_parallel_size=self._data_parallel_size,
+            tensor_parallel_size=self._tensor_parallel_size,
+        )
+        local_worker = next(
+            (worker for worker in workers if worker.physical_device_id == device_id), None
+        )
+        self._context = ipc_module.IPCContext(endpoint, device_id, local_worker, workers)
+        return self._context
 
-        ipc_module.IPCWeightTransport._device_order = staticmethod(device_order)
-        ipc_module.IPCWeightTransport.prepare = prepare
+    ipc_module.IPCWeightTransport._device_order = staticmethod(device_order)
+    ipc_module.IPCWeightTransport.prepare = prepare
 
-        # Trainer and rollout processes share the rollout host. Give the vLLM
-        # server its own host-socket range so its HCCL setups cannot collide
-        # with the trainer's process groups.
-        try:
-            from hyper_rl.rollout import vllm as vllm_module
+    # Trainer and rollout processes share the rollout host. Give the vLLM
+    # server its own host-socket range so its HCCL setups cannot collide
+    # with the trainer's process groups.
+    try:
+        vllm_module = import_module("hyper_rl.rollout.vllm")
 
-            original_command = vllm_module.VLLMGenerationEngine._server_command
+        original_command = vllm_module.VLLMGenerationEngine._server_command
 
-            def server_command(self, host, port):
-                command = original_command(self, host, port)
-                # Upstream only disables FRACTAL_NZ for colocated rollout; direct
-                # weight publication needs it disabled for disjoint deployment too.
-                index = None
-                for position, value in enumerate(command):
-                    if value == "--additional-config":
-                        index = position + 1
-                if index is not None:
-                    try:
-                        additional = json.loads(command[index])
-                    except ValueError:
-                        additional = {}
-                    additional.setdefault("weight_nz_mode", 0)
-                    command[index] = json.dumps(additional)
-                else:
-                    command.extend(("--additional-config", json.dumps({"weight_nz_mode": 0})))
-                # Crop checkpoints without Engram layers must not pass
-                # --engram-config: vLLM rejects it for an empty n-gram layer set.
+        def server_command(self, host: str, port: int) -> list[str]:
+            """Apply launcher overrides to the server command."""
+            command = original_command(self, host, port)
+            # Upstream only disables FRACTAL_NZ for colocated rollout; direct
+            # weight publication needs it disabled for disjoint deployment too.
+            index = None
+            for position, value in enumerate(command):
+                if value == "--additional-config":
+                    index = position + 1
+            if index is not None:
                 try:
-                    rollout_config = Path(self._rollout_dir) / "config.json"
-                    if rollout_config.is_file():
-                        model_config = json.loads(rollout_config.read_text(encoding="utf-8"))
-                        text_config = model_config.get("text_config", {})
-                        engram_layers = model_config.get(
-                            "engram_layer_ids", text_config.get("engram_layer_ids", [])
-                        )
-                        if not engram_layers:
-                            while "--engram-config" in command:
-                                position = command.index("--engram-config")
-                                del command[position:position + 2]
-                except Exception:  # pragma: no cover - config surface may vary
-                    pass
-                return command
-
-            vllm_module.VLLMGenerationEngine._server_command = server_command
-
-            original_environment = vllm_module.VLLMGenerationEngine._server_environment
-
-            def server_environment(self, visible_devices):
-                environment = original_environment(self, visible_devices)
-                environment["HCCL_HOST_SOCKET_PORT_RANGE"] = os.environ.get(
-                    "HX_SERVER_HOST_SOCKET_PORT_RANGE", "62000-63999"
-                )
-                return environment
-
-            vllm_module.VLLMGenerationEngine._server_environment = server_environment
-
-            # Keep the vLLM server output in its own file: it otherwise lands in
-            # the multi-GB node0.log together with 128 trainer ranks.
-            original_launch_client = vllm_module.VLLMGenerationEngine._launch_client
-
-            def launch_client(self, visible_devices, host, port):
-                run_dir = os.environ.get("HYPER_RL_FAILURE_DIR")
-                if not run_dir:
-                    return original_launch_client(self, visible_devices, host, port)
-                log_path = Path(run_dir) / "vllm_server.log"
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    connection = vllm_module.socket.create_connection((host, port), timeout=0.2)
-                except OSError:
-                    pass
-                else:
-                    connection.close()
-                    raise RuntimeError(
-                        f"Configured vLLM endpoint is already in use before launch: {host}:{port}"
+                    additional = json.loads(command[index])
+                except ValueError:
+                    additional = {}
+                additional.setdefault("weight_nz_mode", 0)
+                command[index] = json.dumps(additional)
+            else:
+                command.extend(("--additional-config", json.dumps({"weight_nz_mode": 0})))
+            # Crop checkpoints without Engram layers must not pass
+            # --engram-config: vLLM rejects it for an empty n-gram layer set.
+            try:
+                rollout_config = Path(self._rollout_dir) / "config.json"
+                if rollout_config.is_file():
+                    model_config = json.loads(rollout_config.read_text(encoding="utf-8"))
+                    text_config = model_config.get("text_config", {})
+                    engram_layers = model_config.get(
+                        "engram_layer_ids", text_config.get("engram_layer_ids", [])
                     )
-                with open(log_path, "ab", buffering=0) as server_log:
-                    process = vllm_module.subprocess.Popen(  # pylint: disable=R1732
-                        self._server_command(host, port),
-                        env=self._server_environment(visible_devices),
-                        shell=False,
-                        start_new_session=True,
-                        stdout=server_log,
-                        stderr=vllm_module.subprocess.STDOUT,
-                    )
-                client = vllm_module._VLLMHTTPClient(
-                    process,
-                    f"http://{host}:{port}",
-                    self._model.name,
-                    request_timeout=float(self._config.get("request_timeout", 600)),
-                    router_capture_spec=self._router_capture_spec,
+                    if not engram_layers:
+                        while "--engram-config" in command:
+                            position = command.index("--engram-config")
+                            del command[position:position + 2]
+            except Exception:  # pragma: no cover - config surface may vary
+                pass
+            return command
+
+        vllm_module.VLLMGenerationEngine._server_command = server_command
+
+        original_environment = vllm_module.VLLMGenerationEngine._server_environment
+
+        def server_environment(self, visible_devices: str) -> dict[str, str]:
+            """Reserve a separate socket range for the server."""
+            environment = original_environment(self, visible_devices)
+            environment["HCCL_HOST_SOCKET_PORT_RANGE"] = os.environ.get(
+                "HX_SERVER_HOST_SOCKET_PORT_RANGE", "62000-63999"
+            )
+            return environment
+
+        vllm_module.VLLMGenerationEngine._server_environment = server_environment
+
+        # Keep the vLLM server output in its own file: it otherwise lands in
+        # the multi-GB node0.log together with 128 trainer ranks.
+        original_launch_client = vllm_module.VLLMGenerationEngine._launch_client
+
+        def launch_client(self, visible_devices: str, host: str, port: int) -> Any:
+            """Capture server output separately when a run directory is available."""
+            run_dir = os.environ.get("HYPER_RL_FAILURE_DIR")
+            if not run_dir:
+                return original_launch_client(self, visible_devices, host, port)
+            log_path = Path(run_dir) / "vllm_server.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                connection = vllm_module.socket.create_connection((host, port), timeout=0.2)
+            except OSError:
+                pass
+            else:
+                connection.close()
+                raise RuntimeError(
+                    f"Configured vLLM endpoint is already in use before launch: {host}:{port}"
                 )
-                try:
-                    client.wait_ready(float(self._config.get("startup_timeout", 300)))
-                    self._verify_worker_numerical_policies(client)
-                except Exception:
-                    client.close()
-                    raise
-                return client
+            with open(log_path, "ab", buffering=0) as server_log:
+                process = vllm_module.subprocess.Popen(  # pylint: disable=R1732
+                    self._server_command(host, port),
+                    env=self._server_environment(visible_devices),
+                    shell=False,
+                    start_new_session=True,
+                    stdout=server_log,
+                    stderr=vllm_module.subprocess.STDOUT,
+                )
+            client = vllm_module._VLLMHTTPClient(
+                process,
+                f"http://{host}:{port}",
+                self._model.name,
+                request_timeout=float(self._config.get("request_timeout", 600)),
+                router_capture_spec=self._router_capture_spec,
+            )
+            try:
+                client.wait_ready(float(self._config.get("startup_timeout", 300)))
+                self._verify_worker_numerical_policies(client)
+            except Exception:
+                client.close()
+                raise
+            return client
 
-            vllm_module.VLLMGenerationEngine._launch_client = launch_client
-        except Exception:  # pragma: no cover - optional import surface
-            pass
+        vllm_module.VLLMGenerationEngine._launch_client = launch_client
+    except Exception:  # pragma: no cover - optional import surface
+        pass
 
+
+def _install_model_defaults():
     # Host Engram requires an explicit model_init_dtype in the build context,
     # but hyper_rl's model target never passes one. Default it to float32, which
     # the external Host state requires together with fp32 main parameters.
@@ -433,7 +452,7 @@ def install() -> None:
     # freeze_config to the builder so hyper_parallel freezes matching subtrees
     # before planning/FSDP (used by the full-weight frozen-expert smoke).
     try:
-        from hyper_parallel.models import HyperAutoModelForCausalLM as _auto_model
+        _auto_model = import_module("hyper_parallel.models").HyperAutoModelForCausalLM
 
         _freeze_patterns = json.loads(os.environ.get("HX_FREEZE_PATTERNS", "[]"))
 
@@ -454,6 +473,8 @@ def install() -> None:
     except Exception:  # pragma: no cover - optional import surface
         pass
 
+
+def _install_host_optimizer():
     # --- Host Engram (engram_storage_backend=host) integration -------------
     # hyper_rl builds a dense AdamW over every model parameter and never calls
     # the external Host state hooks. Mirror hyper_parallel's own trainer:
@@ -462,14 +483,13 @@ def install() -> None:
     #   * residency check tolerates CPU-resident Host table parameters.
     # Only activates when the model actually carries external Host state.
     try:
-        from hyper_parallel.models.external_state import get_model_external_state as _gmes
-        from hyper_parallel.components.optim.mixed_precision_optimizer import (
-            Float16OptimizerWithFloat16Params as _F16,
-            MixedPrecisionOptimizer as _MPO,
-        )
-        from hyper_parallel import SkipDTensorDispatch as _SkipDTensorDispatch
-        from hyper_rl.workers.engine import optimizer as _opt_module
-        from hyper_rl.workers.engine import residency as _res_module
+        _gmes = import_module("hyper_parallel.models.external_state").get_model_external_state
+        optim = import_module("hyper_parallel.components.optim.mixed_precision_optimizer")
+        _F16 = optim.Float16OptimizerWithFloat16Params
+        _MPO = optim.MixedPrecisionOptimizer
+        _SkipDTensorDispatch = import_module("hyper_parallel").SkipDTensorDispatch
+        _opt_module = import_module("hyper_rl.workers.engine.optimizer")
+        _res_module = import_module("hyper_rl.workers.engine.residency")
 
         _HOST_MODE = {"active": False}
 
@@ -517,11 +537,7 @@ def install() -> None:
             return optimizer, lr_scheduler
 
         _opt_module.build_role_optimizer = _build_role_optimizer
-        try:
-            from hyper_rl.trainer import build as _build_module
-            _build_module.build_role_optimizer = _build_role_optimizer
-        except Exception:
-            pass
+        build_module.build_role_optimizer = _build_role_optimizer
 
         _original_step = _opt_module.optimizer_step
 
@@ -547,7 +563,6 @@ def install() -> None:
                 # guard is collective-consistent (stage_check/all_reduce), so
                 # every rank skips this optimizer step, drops all pending
                 # gradients and returns to ACCUMULATING for the next batch.
-                import logging
                 logging.getLogger("multinode_patch").warning(
                     "optimizer step skipped (non-finite gradients): %s", error,
                 )
@@ -567,8 +582,8 @@ def install() -> None:
 
         _opt_module.optimizer_step = _optimizer_step
         try:
-            from hyper_rl.workers import actor as _actor_module
-            from hyper_rl.workers import critic as _critic_module
+            _actor_module = import_module("hyper_rl.workers.actor")
+            _critic_module = import_module("hyper_rl.workers.critic")
             _actor_module.optimizer_step = _optimizer_step
             _critic_module.optimizer_step = _optimizer_step
         except Exception:
@@ -589,15 +604,16 @@ def install() -> None:
     except Exception:  # pragma: no cover - optional import surface
         pass
 
+
+def _install_publication():
     # Optional: skip the post-update weight publication on the final step.
     # For max_steps=1 runs nothing consumes the new weights, and on node0 the
     # publication gather (18GB fused expert params) cannot fit next to the
     # awake vLLM weights. Enabled only via HX_SKIP_FINAL_PUBLISH=1.
     if os.environ.get("HX_SKIP_FINAL_PUBLISH") == "1":
         try:
-            import logging
 
-            from hyper_rl.trainer import colocate_async as _co
+            _co = import_module("hyper_rl.trainer.colocate_async")
 
             _log = logging.getLogger("multinode_patch")
             _original_publish_and_resume = _co.ColocateAsyncTrainer._publish_policy_and_resume
@@ -607,7 +623,7 @@ def install() -> None:
                     _log.warning(
                         "HX_SKIP_FINAL_PUBLISH: skipping final-step weight publication "
                         "(step=%s max_steps=%s)", self.state.global_step, self.state.max_steps)
-                    return
+                    return None
                 return _original_publish_and_resume(self)
 
             _co.ColocateAsyncTrainer._publish_policy_and_resume = _publish_policy_and_resume
@@ -620,8 +636,6 @@ def install() -> None:
     # consumes the new weights).
     def _dump_npu_memory_snapshot(npu) -> None:
         """Log the largest active allocations so publication ballast is visible."""
-        import collections
-        import logging
 
         _logger = logging.getLogger("multinode_patch")
         try:
@@ -647,11 +661,9 @@ def install() -> None:
         _logger.warning("memory_snapshot active top blocks: %s", summary)
 
     try:
-        import logging
 
-        import torch
 
-        from hyper_rl.trainer import sync as _sync
+        _sync = import_module("hyper_rl.trainer.sync")
 
         _log = logging.getLogger("multinode_patch")
         _skip_final_sync = os.environ.get("HX_SKIP_FINAL_PUBLISH") == "1"
@@ -692,6 +704,8 @@ def install() -> None:
     except Exception:  # pragma: no cover - optional import surface
         pass
 
+
+def _install_startup_barrier():
     # The barrier must run right before initialize_distributed, after every
     # rank finished its (variable-latency) imports and device setup.
     try:
@@ -704,5 +718,3 @@ def install() -> None:
         build_module._TrainerBuilder._setup_runtime = _setup_runtime
     except Exception:  # pragma: no cover - optional import surface
         pass
-
-    _PATCHED = True
